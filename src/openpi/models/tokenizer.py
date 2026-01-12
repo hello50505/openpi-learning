@@ -13,6 +13,14 @@ import openpi.shared.download as download
 
 class PaligemmaTokenizer:
     def __init__(self, max_len: int = 48):
+        """初始化 PaliGemma 分词器。
+        
+        功能说明:
+        加载预训练的 PaliGemma SentencePiece 模型。
+        
+        参数:
+            max_len: 最大 token 序列长度。
+        """
         self._max_len = max_len
 
         path = download.maybe_download("gs://big_vision/paligemma_tokenizer.model", gs={"token": "anon"})
@@ -20,6 +28,31 @@ class PaligemmaTokenizer:
             self._tokenizer = sentencepiece.SentencePieceProcessor(model_proto=f.read())
 
     def tokenize(self, prompt: str, state: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+        """对提示词和可选的状态进行分词。
+        
+        功能说明:
+        将文本提示和机器人状态转换为 token 序列。
+        支持两种格式:
+        1. Pi05 格式 (state is not None): 状态被离散化并作为文本的一部分。
+        2. Pi0 格式 (state is None): 状态由 Action Expert 处理，这里只处理文本。
+        
+        实现细节:
+        1. 文本清洗: 去除首尾空格，替换下划线和换行符。
+        2. 状态处理 (如果存在):
+           - 将状态值离散化为 256 个区间 (假设范围 [-1, 1])。
+           - 将离散化后的整数转换为字符串序列。
+           - 构造完整提示: "Task: {text}, State: {state};\nAction: "
+        3. 编码: 使用 SentencePiece 编码文本。
+        4. 填充/截断: 调整序列长度到 max_len，并生成掩码。
+        
+        参数:
+            prompt: 文本提示。
+            state: 机器人状态向量 (可选)。
+            
+        返回:
+            tokens: token ID 数组。
+            mask: 有效 token 掩码。
+        """
         cleaned_text = prompt.strip().replace("_", " ").replace("\n", " ")
         if state is not None:
             # This is the Pi05 format, where the state is part of the discrete language input.
@@ -50,6 +83,12 @@ class PaligemmaTokenizer:
 
 class FASTTokenizer:
     def __init__(self, max_len: int = 256, fast_tokenizer_path: str = "physical-intelligence/fast"):
+        """初始化 FAST 分词器。
+        
+        功能说明:
+        结合 PaliGemma 分词器（用于文本）和 FAST 分词器（用于动作）。
+        FAST (Fast Action Space Tokenization) 是一种将连续动作空间映射到离散 token 的方法。
+        """
         self._max_len = max_len
 
         # Download base PaliGemma tokenizer
@@ -64,6 +103,28 @@ class FASTTokenizer:
     def tokenize(
         self, prompt: str, state: np.ndarray, actions: np.ndarray | None
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """对提示、状态和动作进行分词。
+        
+        功能说明:
+        生成用于训练或推理的 token 序列。
+        序列结构: Prefix (Task + State) + Postfix (Action Tokens)。
+        
+        实现细节:
+        1. 前缀 (Prefix):
+           - 文本清洗。
+           - 状态离散化 (256 bins)。
+           - 格式: "Task: {text}, State: {state};\n"
+           - 使用 PaliGemma 分词器编码。
+        2. 后缀 (Postfix) - 如果提供 actions:
+           - 使用 FAST 分词器将连续动作转换为 token。
+           - 将 FAST token 映射到 PaliGemma 词表的高频段 (倒数)。
+           - 格式: "Action: " + action_tokens + "|"
+        3. 掩码构造:
+           - token_mask: 有效 token。
+           - ar_mask: 自回归掩码 (前缀部分为 0/双向，后缀部分为 1/因果)。
+           - loss_mask: 仅在后缀(动作)部分计算损失。
+        4. 填充/截断。
+        """
         cleaned_text = prompt.lower().strip().replace("_", " ")
 
         # Convention: state gets discretized into 256 discrete bins (assumed range after normalization: [-1, 1])
@@ -117,6 +178,17 @@ class FASTTokenizer:
         return np.asarray(tokens), np.asarray(token_mask), np.asarray(ar_mask), np.asarray(loss_mask)
 
     def extract_actions(self, tokens: np.ndarray, action_horizon: int, action_dim: int) -> np.ndarray:
+        """从预测的 token 序列中提取动作。
+        
+        功能说明:
+        将模型生成的 token 序列解码回连续动作空间。
+        
+        实现细节:
+        1. 解码整个 token 序列为字符串。
+        2. 解析字符串，提取 "Action: " 和 "|" 之间的内容。
+        3. 将提取的 token 重新编码，并映射回 FAST token ID。
+        4. 使用 FAST 分词器解码为连续动作值。
+        """
         # Decode predicted output tokens
         decoded_tokens = self._paligemma_tokenizer.decode(tokens.tolist())
 
@@ -134,6 +206,12 @@ class FASTTokenizer:
         )[0]
 
     def _act_tokens_to_paligemma_tokens(self, tokens: np.ndarray | list[int]) -> np.ndarray:
+        """将动作 token ID 映射到 PaliGemma 词表 ID。
+        
+        实现细节:
+        使用 PaliGemma 词表的末尾部分来表示动作 token。
+        映射公式: PaliGemma_Vocab_Size - 1 - Skip_Tokens - Action_Token_ID
+        """
         if isinstance(tokens, list):
             tokens = np.array(tokens)
         return self._paligemma_tokenizer.vocab_size() - 1 - self._fast_skip_tokens - tokens
@@ -148,6 +226,7 @@ class FASTTokenizer:
 class BinningTokenizer:
     """
     Standard RT-2 / OpenVLA style binning tokenizer.
+    标准 RT-2 / OpenVLA 风格的分箱分词器。
     """
 
     def __init__(self, max_len: int = 256, n_bins: int = 256):
@@ -164,18 +243,18 @@ class BinningTokenizer:
     def tokenize(
         self, prompt: str, state: np.ndarray, actions: np.ndarray | None
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """Tokenize a prompt and state into a sequence of tokens.
+        """将提示和状态分词为 token 序列。
 
-        Args:
-            prompt: The text prompt to tokenize.
-            state: The state array to discretize and tokenize.
-            actions: Must be None. Action encoding is not currently supported.
+        参数:
+            prompt: 要分词的文本提示。
+            state: 要离散化和分词的状态数组。
+            actions: 必须为 None。目前不支持动作编码（仅用于推理）。
 
-        Returns:
-            A tuple of (tokens, token_mask, ar_mask, targets).
+        返回:
+            (tokens, token_mask, ar_mask, targets) 的元组。
 
-        Raises:
-            NotImplementedError: If actions is not None.
+        异常:
+            NotImplementedError: 如果 actions 不为 None。
         """
         cleaned_text = prompt.lower().strip().replace("_", " ")
 
@@ -220,6 +299,14 @@ class BinningTokenizer:
         return np.asarray(tokens), np.asarray(token_mask), np.asarray(ar_mask), np.asarray(loss_mask)
 
     def extract_actions(self, tokens: np.ndarray, action_horizon: int, action_dim: int) -> np.ndarray:
+        """从 token 中提取动作。
+        
+        实现细节:
+        1. 解码 token 字符串。
+        2. 提取动作部分的 token。
+        3. 将 token ID 映射回 [0, n_bins-1] 的整数。
+        4. 反归一化: (bin / n_bins) * 2 - 1，映射回 [-1, 1]。
+        """
         # Decode predicted output tokens
         decoded_tokens = self._paligemma_tokenizer.decode(tokens.tolist())
 
@@ -246,9 +333,15 @@ class BinningTokenizer:
 class FSQTokenizer:
     """
     FSQ tokenizer from the FAST paper baselines.
+    FAST 论文基线中的 FSQ (Finite Scalar Quantization) 分词器。
     """
 
     def __init__(self, max_len: int = 256, fsq_tokenizer_path: str | None = None):
+        """初始化 FSQ 分词器。
+        
+        功能说明:
+        加载 FSQ 模型检查点，并编译 JAX 函数用于分词和反分词。
+        """
         self._max_len = max_len
 
         assert fsq_tokenizer_path is not None, "fsq_tokenizer_path must be provided"
@@ -300,6 +393,10 @@ class FSQTokenizer:
     def tokenize(
         self, prompt: str, state: np.ndarray, actions: np.ndarray | None
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """对提示和状态进行分词。
+        
+        注意: 目前不支持动作编码 (NotImplementedError)。
+        """
         cleaned_text = prompt.lower().strip().replace("_", " ")
 
         # Convention: state gets discretized into 256 discrete bins (assumed range after normalization: [-1, 1])
@@ -343,6 +440,13 @@ class FSQTokenizer:
         return np.asarray(tokens), np.asarray(token_mask), np.asarray(ar_mask), np.asarray(loss_mask)
 
     def extract_actions(self, tokens: np.ndarray, action_horizon: int, action_dim: int) -> np.ndarray:
+        """从 token 中提取动作。
+        
+        实现细节:
+        1. 解析 token 字符串。
+        2. 提取动作 token。
+        3. 使用 FSQ detokenize 函数解码为连续动作。
+        """
         # Decode predicted output tokens
         decoded_tokens = self._paligemma_tokenizer.decode(tokens.tolist())
 

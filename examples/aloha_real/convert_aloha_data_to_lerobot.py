@@ -21,6 +21,15 @@ import tyro
 
 @dataclasses.dataclass(frozen=True)
 class DatasetConfig:
+    """数据集配置类。
+    
+    参数:
+        use_videos: 是否将图像编码为视频文件 (mp4) 以节省空间。
+        tolerance_s: 时间戳容差。
+        image_writer_processes: 写入图像/视频的进程数。
+        image_writer_threads: 每个进程的线程数。
+        video_backend: 视频编码后端 (如 'ffmpeg', 'pyav')。
+    """
     use_videos: bool = True
     tolerance_s: float = 0.0001
     image_writer_processes: int = 10
@@ -40,6 +49,18 @@ def create_empty_dataset(
     has_effort: bool = False,
     dataset_config: DatasetConfig = DEFAULT_DATASET_CONFIG,
 ) -> LeRobotDataset:
+    """创建一个空的 LeRobot 数据集结构。
+    
+    功能说明:
+    定义数据集的元数据结构 (features)，包括电机状态、动作、图像等字段的类型和形状。
+    
+    参数:
+        repo_id: HuggingFace 数据集 ID (例如 'user/dataset_name')。
+        robot_type: 机器人类型 ('aloha' 或 'mobile_aloha')。
+        mode: 图像存储模式 ('video' 或 'image')。
+        has_velocity: 是否包含速度数据。
+        has_effort: 是否包含力矩/电流数据。
+    """
     motors = [
         "right_waist",
         "right_shoulder",
@@ -126,22 +147,30 @@ def create_empty_dataset(
 
 
 def get_cameras(hdf5_files: list[Path]) -> list[str]:
+    """从 HDF5 文件中获取摄像头名称列表 (忽略深度通道)。"""
     with h5py.File(hdf5_files[0], "r") as ep:
         # ignore depth channel, not currently handled
         return [key for key in ep["/observations/images"].keys() if "depth" not in key]  # noqa: SIM118
 
 
 def has_velocity(hdf5_files: list[Path]) -> bool:
+    """检查 HDF5 文件是否包含速度数据。"""
     with h5py.File(hdf5_files[0], "r") as ep:
         return "/observations/qvel" in ep
 
 
 def has_effort(hdf5_files: list[Path]) -> bool:
+    """检查 HDF5 文件是否包含力矩数据。"""
     with h5py.File(hdf5_files[0], "r") as ep:
         return "/observations/effort" in ep
 
 
 def load_raw_images_per_camera(ep: h5py.File, cameras: list[str]) -> dict[str, np.ndarray]:
+    """加载单个剧集的所有图像数据。
+    
+    功能说明:
+    支持加载未压缩的图像数组或压缩的图像数据 (需要 OpenCV 解码)。
+    """
     imgs_per_cam = {}
     for camera in cameras:
         uncompressed = ep[f"/observations/images/{camera}"].ndim == 4
@@ -165,6 +194,7 @@ def load_raw_images_per_camera(ep: h5py.File, cameras: list[str]) -> dict[str, n
 def load_raw_episode_data(
     ep_path: Path,
 ) -> tuple[dict[str, np.ndarray], torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    """加载单个 HDF5 文件的所有数据 (图像、状态、动作、速度、力矩)。"""
     with h5py.File(ep_path, "r") as ep:
         state = torch.from_numpy(ep["/observations/qpos"][:])
         action = torch.from_numpy(ep["/action"][:])
@@ -196,6 +226,12 @@ def populate_dataset(
     task: str,
     episodes: list[int] | None = None,
 ) -> LeRobotDataset:
+    """将原始 HDF5 数据填充到 LeRobot 数据集中。
+    
+    功能说明:
+    遍历所有剧集文件，逐帧读取数据并添加到 dataset 对象中。
+    最后保存剧集数据。
+    """
     if episodes is None:
         episodes = range(len(hdf5_files))
 
@@ -238,6 +274,22 @@ def port_aloha(
     mode: Literal["video", "image"] = "image",
     dataset_config: DatasetConfig = DEFAULT_DATASET_CONFIG,
 ):
+    """主转换函数。
+    
+    功能说明:
+    协调整个转换过程：
+    1. 准备原始数据 (如果本地不存在则下载)。
+    2. 创建空的 LeRobot 数据集。
+    3. 填充数据。
+    4. 整理并可选地推送到 HuggingFace Hub。
+    
+    参数:
+        raw_dir: 原始 HDF5 文件的本地目录。
+        repo_id: 目标数据集 ID。
+        raw_repo_id: 如果 raw_dir 为空，从该 ID 下载原始数据。
+        task: 任务描述字符串。
+        push_to_hub: 是否上传到 HuggingFace。
+    """
     if (LEROBOT_HOME / repo_id).exists():
         shutil.rmtree(LEROBOT_HOME / repo_id)
 

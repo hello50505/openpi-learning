@@ -81,10 +81,13 @@ IMAGE_RESOLUTION = (224, 224)
 @at.typecheck
 @struct.dataclass
 class Observation(Generic[ArrayT]):
-    """Holds observations, i.e., inputs to the model.
-
-    See `Observation.from_dict` to see the expected dictionary form. This is the format
-    that should be produced by the data transforms.
+    """保存观测数据，即模型的输入。
+    
+    功能说明:
+    这是一个结构化的数据类，用于存储模型所需的所有输入数据，包括图像、状态、文本提示等。
+    它定义了数据在模型内部流转的标准格式。
+    
+    参见 `Observation.from_dict` 了解预期的字典格式。这是数据转换(transforms)应该生成的格式。
     """
 
     # Images, in [-1, 1] float32.
@@ -108,7 +111,17 @@ class Observation(Generic[ArrayT]):
 
     @classmethod
     def from_dict(cls, data: at.PyTree[ArrayT]) -> "Observation[ArrayT]":
-        """This method defines the mapping between unstructured data (i.e., nested dict) to the structured Observation format."""
+        """从字典创建 Observation 对象。
+        
+        功能说明:
+        定义了从非结构化数据（即嵌套字典）到结构化 Observation 格式的映射。
+        
+        实现细节:
+        1. 验证 tokenized_prompt 和 tokenized_prompt_mask 是否成对出现。
+        2. 图像数据类型转换:
+           - 如果是 uint8 (numpy 或 torch)，转换为 float32 并归一化到 [-1, 1]。
+           - 如果是 torch tensor，还需要调整维度顺序 (permute) 为 (B, H, W, C)。
+        """
         # Ensure that tokenized_prompt and tokenized_prompt_mask are provided together.
         if ("tokenized_prompt" in data) != ("tokenized_prompt_mask" in data):
             raise ValueError("tokenized_prompt and tokenized_prompt_mask must be provided together.")
@@ -129,7 +142,7 @@ class Observation(Generic[ArrayT]):
         )
 
     def to_dict(self) -> at.PyTree[ArrayT]:
-        """Convert the Observation to a nested dict."""
+        """将 Observation 转换回嵌套字典。"""
         result = dataclasses.asdict(self)
         result["image"] = result.pop("images")
         result["image_mask"] = result.pop("image_masks")
@@ -149,8 +162,31 @@ def preprocess_observation(
     image_keys: Sequence[str] = IMAGE_KEYS,
     image_resolution: tuple[int, int] = IMAGE_RESOLUTION,
 ) -> Observation:
-    """Preprocess the observations by performing image augmentations (if train=True), resizing (if necessary), and
-    filling in a default image mask (if necessary).
+    """预处理观测数据。
+    
+    功能说明:
+    对输入的观测数据进行预处理，包括图像调整大小、数据增强（仅训练时）以及填充默认掩码。
+    
+    实现细节:
+    1. 验证: 检查输入的 images 字典是否包含所有必需的键 (image_keys)。
+    2. 图像处理循环:
+       - 调整大小: 如果图像尺寸不符合 image_resolution，则进行 resize (带 padding)。
+       - 训练时数据增强 (train=True):
+         - 归一化转换: [-1, 1] -> [0, 1] 以适应 augmax 库。
+         - 定义变换链:
+           - 如果不是手腕相机 ("wrist" not in key): 应用随机裁剪 (RandomCrop)、调整大小 (Resize) 和旋转 (Rotate)。
+           - 所有相机: 应用颜色抖动 (ColorJitter: 亮度、对比度、饱和度)。
+         - 应用变换: 使用 jax.vmap 并行处理 batch 中的图像。
+         - 恢复归一化: [0, 1] -> [-1, 1]。
+    3. 掩码处理:
+       - 如果输入中缺少某个图像的掩码，默认生成全 True 的掩码（表示图像有效）。
+    
+    参数:
+        rng: 随机数生成器 key (用于数据增强)。
+        observation: 输入的观测对象。
+        train: 是否处于训练模式 (决定是否应用数据增强)。
+        image_keys: 需要处理的图像键列表。
+        image_resolution: 目标图像分辨率。
     """
 
     if not set(image_keys).issubset(observation.images):
@@ -210,8 +246,10 @@ def preprocess_observation(
 
 @dataclasses.dataclass(frozen=True)
 class BaseModelConfig(abc.ABC):
-    """Configuration shared by all models. Specific models should inherit from this class, and implement the `create`
-    method to create the corresponding model.
+    """所有模型配置的基类。
+    
+    功能说明:
+    定义了所有模型共享的配置参数。具体的模型配置应继承此类，并实现 `create` 方法。
     """
 
     # Action space dimension.
@@ -224,14 +262,23 @@ class BaseModelConfig(abc.ABC):
     @property
     @abc.abstractmethod
     def model_type(self) -> ModelType:
-        """The model type."""
+        """模型类型。"""
 
     @abc.abstractmethod
     def create(self, rng: at.KeyArrayLike) -> "BaseModel":
-        """Create a new model, initializing parameters."""
+        """创建新模型并初始化参数。"""
 
     def load(self, params: at.Params, *, remove_extra_params: bool = True) -> "BaseModel":
-        """Create a model with the given parameters."""
+        """使用给定参数加载模型。
+        
+        实现细节:
+        1. 使用 `nnx.eval_shape` 创建抽象模型结构（不分配内存）。
+        2. 分离模型结构 (graphdef) 和状态 (state)。
+        3. 如果 `remove_extra_params` 为 True，则过滤掉 params 中多余的参数（只保留 state 中存在的）。
+        4. 检查参数结构是否匹配 (check_pytree_equality)。
+        5. 将 params 注入到 state 中。
+        6. 合并 graphdef 和 state，返回完整的模型实例。
+        """
         model = nnx.eval_shape(self.create, jax.random.key(0))
         graphdef, state = nnx.split(model)
         if remove_extra_params:
@@ -241,6 +288,11 @@ class BaseModelConfig(abc.ABC):
         return nnx.merge(graphdef, state)
 
     def load_pytorch(self, train_config, weight_path: str):
+        """加载 PyTorch 权重。
+        
+        功能说明:
+        用于加载 PyTorch 版本的模型权重（通常用于推理或转换）。
+        """
         logger.info(f"train_config: {train_config}")
         model = pi0_pytorch.PI0Pytorch(config=train_config.model)
         safetensors.torch.load_model(model, weight_path)
@@ -248,21 +300,26 @@ class BaseModelConfig(abc.ABC):
 
     @abc.abstractmethod
     def inputs_spec(self, *, batch_size: int = 1) -> tuple[Observation, Actions]:
-        """Returns the input specification for the model. Values are jax.ShapeDtypeStruct."""
+        """返回模型的输入规格 (ShapeDtypeStruct)。"""
 
     def fake_obs(self, batch_size: int = 1) -> Observation:
+        """生成伪造的观测数据（用于初始化或测试）。"""
         observation_spec, _ = self.inputs_spec(batch_size=batch_size)
         return jax.tree.map(lambda x: jnp.ones(x.shape, x.dtype), observation_spec)
 
     def fake_act(self, batch_size: int = 1) -> Actions:
+        """生成伪造的动作数据（用于初始化或测试）。"""
         _, action_spec = self.inputs_spec(batch_size=batch_size)
         return jax.tree.map(lambda x: jnp.ones(x.shape, x.dtype), action_spec)
 
 
 @dataclasses.dataclass
 class BaseModel(nnx.Module, abc.ABC):
-    """Base class for all model implementations. Specific models should inherit from this class. They should call
-    super().__init__() to initialize the shared attributes (action_dim, action_horizon, and max_token_len).
+    """所有模型实现的基类。
+    
+    功能说明:
+    定义了模型必须实现的接口。具体模型应继承此类。
+    子类应调用 `super().__init__()` 来初始化共享属性。
     """
 
     action_dim: int
@@ -277,10 +334,14 @@ class BaseModel(nnx.Module, abc.ABC):
         actions: Actions,
         *,
         train: bool = False,
-    ) -> at.Float[at.Array, "*b ah"]: ...
+    ) -> at.Float[at.Array, "*b ah"]: 
+        """计算训练损失。"""
+        ...
 
     @abc.abstractmethod
-    def sample_actions(self, rng: at.KeyArrayLike, observation: Observation, **kwargs) -> Actions: ...
+    def sample_actions(self, rng: at.KeyArrayLike, observation: Observation, **kwargs) -> Actions: 
+        """采样动作（推理）。"""
+        ...
 
 
 def restore_params(
@@ -290,19 +351,27 @@ def restore_params(
     dtype: jnp.dtype | None = None,
     sharding: jax.sharding.Sharding | None = None,
 ) -> at.Params:
-    """Restores unstructured params PyTree from a checkpoint.
+    """从检查点恢复非结构化的参数 PyTree。
 
-    This works with checkpoints saved with `save_state` during openpi training (see `training/checkpoints.py`) as
-    well as pre-trained checkpoints released for openpi.
+    功能说明:
+    加载训练好的模型参数。支持从 `save_state` 保存的检查点（包含 NNX 状态信息）或发布的预训练检查点加载。
+    
+    实现细节:
+    1. 路径处理: 解析本地路径或 GCS 路径。
+    2. 分片 (Sharding) 设置: 如果未提供 sharding 且 restore_type 为 jax.Array，则默认创建全复制 (Replicated) 分片。
+    3. 加载: 使用 `orbax.checkpoint` (ocp) 加载参数。
+    4. NNX 兼容性处理:
+       - NNX 的 `save_state` 会在每个叶子节点添加 "value" 后缀。
+       - 如果检测到所有键路径都以 "value" 结尾，则移除该后缀，返回纯净的字典结构 (pure dict)。
 
-    Args:
-        params_path: The local path to the checkpoint directory.
-        restore_type: The type to restore the params as. Can be set to `np.ndarray` to load the params as a numpy array.
-        dtype: The dtype to restore all params as. If not provided, will use the original dtype from the checkpoint.
-        sharding: The sharding to use for the params. If not provided, the params will be replicated across all devices.
+    参数:
+        params_path: 检查点目录路径。
+        restore_type: 恢复参数的类型 (np.ndarray 或 jax.Array)。
+        dtype: 恢复参数的数据类型。
+        sharding: 参数的分片策略。
 
-    Returns:
-        The restored params.
+    返回:
+        restored params: 恢复后的参数字典。
     """
     params_path = pathlib.Path(params_path).resolve() if not str(params_path).startswith("gs://") else params_path
 

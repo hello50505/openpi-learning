@@ -12,7 +12,7 @@ from openpi.training import config as _config
 
 
 class EnvMode(enum.Enum):
-    """Supported environments."""
+    """支持的机器人环境类型。"""
 
     ALOHA = "aloha"
     ALOHA_SIM = "aloha_sim"
@@ -22,40 +22,39 @@ class EnvMode(enum.Enum):
 
 @dataclasses.dataclass
 class Checkpoint:
-    """Load a policy from a trained checkpoint."""
+    """从训练好的 Checkpoint 加载策略。"""
 
-    # Training config name (e.g., "pi0_aloha_sim").
+    # 训练配置名称 (例如 "pi0_aloha_sim")。
     config: str
-    # Checkpoint directory (e.g., "checkpoints/pi0_aloha_sim/exp/10000").
+    # Checkpoint 目录路径 (例如 "checkpoints/pi0_aloha_sim/exp/10000")。
     dir: str
 
 
 @dataclasses.dataclass
 class Default:
-    """Use the default policy for the given environment."""
+    """使用指定环境的默认策略。"""
 
 
 @dataclasses.dataclass
 class Args:
-    """Arguments for the serve_policy script."""
+    """serve_policy 脚本的命令行参数。"""
 
-    # Environment to serve the policy for. This is only used when serving default policies.
+    # 目标环境。仅当使用默认策略时有效。
     env: EnvMode = EnvMode.ALOHA_SIM
 
-    # If provided, will be used in case the "prompt" key is not present in the data, or if the model doesn't have a default
-    # prompt.
+    # 默认提示词。如果输入数据中没有 "prompt" 字段，或者模型没有内置默认提示词，则使用此值。
     default_prompt: str | None = None
 
-    # Port to serve the policy on.
+    # 服务监听端口。
     port: int = 8000
-    # Record the policy's behavior for debugging.
+    # 是否记录策略的行为用于调试。
     record: bool = False
 
-    # Specifies how to load the policy. If not provided, the default policy for the environment will be used.
+    # 指定如何加载策略。如果不提供，将使用环境的默认策略。
     policy: Checkpoint | Default = dataclasses.field(default_factory=Default)
 
 
-# Default checkpoints that should be used for each environment.
+# 每个环境对应的默认 Checkpoint 配置。
 DEFAULT_CHECKPOINT: dict[EnvMode, Checkpoint] = {
     EnvMode.ALOHA: Checkpoint(
         config="pi05_aloha",
@@ -77,7 +76,11 @@ DEFAULT_CHECKPOINT: dict[EnvMode, Checkpoint] = {
 
 
 def create_default_policy(env: EnvMode, *, default_prompt: str | None = None) -> _policy.Policy:
-    """Create a default policy for the given environment."""
+    """为给定环境创建默认策略。
+    
+    功能说明:
+    根据 `DEFAULT_CHECKPOINT` 字典查找环境对应的配置和权重路径，并加载策略。
+    """
     if checkpoint := DEFAULT_CHECKPOINT.get(env):
         return _policy_config.create_trained_policy(
             _config.get_config(checkpoint.config), checkpoint.dir, default_prompt=default_prompt
@@ -86,7 +89,12 @@ def create_default_policy(env: EnvMode, *, default_prompt: str | None = None) ->
 
 
 def create_policy(args: Args) -> _policy.Policy:
-    """Create a policy from the given arguments."""
+    """根据参数创建策略实例。
+    
+    功能说明:
+    - 如果用户指定了具体的 Checkpoint (config + dir)，则加载该 Checkpoint。
+    - 如果用户选择 Default，则根据 env 参数加载默认策略。
+    """
     match args.policy:
         case Checkpoint():
             return _policy_config.create_trained_policy(
@@ -97,6 +105,15 @@ def create_policy(args: Args) -> _policy.Policy:
 
 
 def main(args: Args) -> None:
+    """主函数：启动 WebSocket 策略服务器。
+    
+    功能说明:
+    1. 创建策略实例 (create_policy)。
+    2. (可选) 如果启用了 record，用 PolicyRecorder 包装策略以记录数据。
+    3. 获取本机 IP 并打印日志。
+    4. 初始化 WebsocketPolicyServer 并开始监听端口 (默认 8000)。
+       服务器将接收客户端发送的观测数据，运行策略推理，并返回动作。
+    """
     policy = create_policy(args)
     policy_metadata = policy.metadata
 

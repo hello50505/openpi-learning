@@ -25,7 +25,17 @@ import openpi.training.sharding as sharding
 
 
 def posemb_sincos_2d(h, w, width, temperature=10_000.0, dtype=jnp.float32):
-    """Follows the MoCo v3 logic."""
+    """计算 2D 正弦-余弦位置编码。
+    
+    功能说明:
+    生成用于图像的二维位置编码，遵循 MoCo v3 的逻辑。
+    
+    实现细节:
+    1. 生成网格坐标 (y, x)。
+    2. 计算频率 omega (基于 temperature)。
+    3. 分别计算 y 和 x 的正弦/余弦嵌入。
+    4. 拼接得到最终的 embedding: [sin(x), cos(x), sin(y), cos(y)]。
+    """
     y, x = jnp.mgrid[:h, :w]
 
     assert width % 4 == 0, "Width must be mult of 4 for sincos posemb"
@@ -38,6 +48,11 @@ def posemb_sincos_2d(h, w, width, temperature=10_000.0, dtype=jnp.float32):
 
 
 def get_posemb(self, typ, seqshape, width, name, dtype=jnp.float32):
+    """获取位置编码。
+    
+    功能说明:
+    根据类型 ('learn' 或 'sincos2d') 返回相应的位置编码参数或常量。
+    """
     if typ == "learn":
         return self.param(
             name,
@@ -51,7 +66,15 @@ def get_posemb(self, typ, seqshape, width, name, dtype=jnp.float32):
 
 
 class MlpBlock(nn.Module):
-    """Transformer MLP / feed-forward block."""
+    """Transformer MLP / 前馈网络块。
+    
+    功能说明:
+    Transformer 编码器中的前馈神经网络部分 (Feed-Forward Network)。
+    
+    实现细节:
+    结构: Dense -> GELU -> Dropout -> Dense。
+    通常将维度扩展 4 倍 (mlp_dim) 然后投影回原维度。
+    """
 
     mlp_dim: int | None = None  # Defaults to 4x input dim
     dropout: float = 0.0
@@ -59,7 +82,7 @@ class MlpBlock(nn.Module):
 
     @nn.compact
     def __call__(self, x, deterministic=True):  # noqa: FBT002
-        """Applies Transformer MlpBlock module."""
+        """应用 Transformer MlpBlock 模块。"""
         inits = {
             "kernel_init": nn.initializers.xavier_uniform(),
             "bias_init": nn.initializers.normal(stddev=1e-6),
@@ -73,7 +96,16 @@ class MlpBlock(nn.Module):
 
 
 class Encoder1DBlock(nn.Module):
-    """Single transformer encoder block (MHSA + MLP)."""
+    """单个 Transformer 编码器块 (MHSA + MLP)。
+    
+    功能说明:
+    标准的 Transformer Encoder 层。
+    
+    实现细节:
+    1. LayerNorm -> MultiHeadAttention -> Dropout -> Residual Add.
+    2. LayerNorm -> MLP -> Dropout -> Residual Add.
+    注意: 这里使用的是 Pre-Norm 结构 (LayerNorm 在 Attention/MLP 之前)。
+    """
 
     mlp_dim: int | None = None  # Defaults to 4x input dim
     num_heads: int = 12
@@ -109,7 +141,16 @@ class Encoder1DBlock(nn.Module):
 
 
 class Encoder(nn.Module):
-    """Transformer Model Encoder for sequence to sequence translation."""
+    """Transformer 模型编码器 (序列到序列转换)。
+    
+    功能说明:
+    堆叠多个 Encoder1DBlock。
+    
+    实现细节:
+    - 支持 `scan` 模式: 使用 `nn.scan` 循环执行层，可以减少编译时间和内存占用（通过 remat/checkpointing）。
+    - 非 `scan` 模式: 标准的 Python 循环堆叠层。
+    - 最后输出经过 LayerNorm。
+    """
 
     depth: int
     mlp_dim: int | None = None  # Defaults to 4x input dim
@@ -162,7 +203,17 @@ class Encoder(nn.Module):
 
 
 class MAPHead(nn.Module):
-    """Multihead Attention Pooling."""
+    """Multihead Attention Pooling (多头注意力池化)。
+    
+    功能说明:
+    使用注意力机制聚合序列特征。
+    
+    实现细节:
+    1. 初始化一个可学习的 `probe` (查询向量)。
+    2. 使用 `probe` 作为 Query，输入序列 `x` 作为 Key 和 Value 进行多头注意力计算。
+    3. 经过 LayerNorm 和 MLP 处理。
+    4. 返回聚合后的特征向量。
+    """
 
     mlp_dim: int | None = None  # Defaults to 4x input dim
     num_heads: int = 12
@@ -186,7 +237,25 @@ class MAPHead(nn.Module):
 
 
 class _Module(nn.Module):
-    """ViT model."""
+    """ViT (Vision Transformer) 模型。
+    
+    功能说明:
+    完整的 Vision Transformer 架构实现。
+    
+    实现细节:
+    1. Patch Embedding: 使用卷积层将图像切分为 patch 并投影。
+    2. Positional Embedding: 添加位置编码 (可学习或 sin-cos)。
+    3. CLS Token (可选): 如果 pool_type 为 'tok'，添加 CLS token。
+    4. Encoder: 通过 Transformer Encoder 处理序列。
+    5. Pooling/Head:
+       - 'map': Multihead Attention Pooling.
+       - 'gap': Global Average Pooling.
+       - 'tok': 使用 CLS token 输出。
+       - '0': 使用第一个 token 输出 (类似 tok 但不显式加 token?)。
+       - 'none': 不做池化，返回序列。
+    6. Representation Layer (可选): 额外的 Dense + Tanh 层。
+    7. Classification Head (可选): 输出 logits。
+    """
 
     num_classes: int | None = None
     patch_size: Sequence[int] = (16, 16)
@@ -296,7 +365,17 @@ def Module(num_classes=None, *, variant=None, **kw):  # pylint: disable=invalid-
 
 
 def decode_variant(variant):
-    """Converts a string like "B" or "B/32" into a params dict."""
+    """解析模型变体字符串。
+    
+    功能说明:
+    将简写的变体字符串（如 "B/16", "So400m/14"）转换为详细的超参数字典。
+    
+    参数:
+        variant: 字符串，格式如 "{size}/{patch_size}"。
+        
+    返回:
+        包含 width, depth, mlp_dim, num_heads, patch_size 的字典。
+    """
     if variant is None:
         return {}
 

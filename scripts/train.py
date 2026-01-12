@@ -29,7 +29,12 @@ import openpi.training.weight_loaders as _weight_loaders
 
 
 def init_logging():
-    """Custom logging format for better readability."""
+    """初始化自定义日志格式。
+    
+    功能说明:
+    设置日志级别为 INFO，并定义了一个包含时间、日志级别、消息、进程ID、文件名和行号的格式。
+    将日志级别简写为单字符 (D, I, W, E, C) 以提高可读性。
+    """
     level_mapping = {"DEBUG": "D", "INFO": "I", "WARNING": "W", "ERROR": "E", "CRITICAL": "C"}
 
     class CustomFormatter(logging.Formatter):
@@ -48,6 +53,22 @@ def init_logging():
 
 
 def init_wandb(config: _config.TrainConfig, *, resuming: bool, log_code: bool = False, enabled: bool = True):
+    """初始化 Weights & Biases (WandB) 实验跟踪。
+    
+    功能说明:
+    用于记录训练过程中的指标、配置和代码。
+    
+    参数:
+        config: 训练配置对象。
+        resuming: 是否是从断点恢复训练。如果是，则尝试读取之前的 run_id。
+        log_code: 是否上传代码快照。
+        enabled: 是否启用 WandB。
+        
+    实现细节:
+    - 如果禁用，设置为 "disabled" 模式。
+    - 如果恢复训练，从 checkpoint 目录读取 `wandb_id.txt` 并恢复对应的 run。
+    - 如果是新训练，初始化新的 run 并保存 ID 到文件。
+    """
     if not enabled:
         wandb.init(mode="disabled")
         return
@@ -71,7 +92,12 @@ def init_wandb(config: _config.TrainConfig, *, resuming: bool, log_code: bool = 
 
 
 def _load_weights_and_validate(loader: _weight_loaders.WeightLoader, params_shape: at.Params) -> at.Params:
-    """Loads and validates the weights. Returns a loaded subset of the weights."""
+    """加载并验证预训练权重。
+    
+    功能说明:
+    使用指定的加载器加载权重，并检查加载的权重结构、形状和数据类型是否与模型定义匹配。
+    返回加载的权重子集（去除 ShapeDtypeStruct 占位符）。
+    """
     loaded_params = loader.load(params_shape)
     at.check_pytree_equality(expected=params_shape, got=loaded_params, check_shapes=True, check_dtypes=True)
 
@@ -85,6 +111,32 @@ def _load_weights_and_validate(loader: _weight_loaders.WeightLoader, params_shap
 def init_train_state(
     config: _config.TrainConfig, init_rng: at.KeyArrayLike, mesh: jax.sharding.Mesh, *, resume: bool
 ) -> tuple[training_utils.TrainState, Any]:
+    """初始化训练状态 (TrainState)。
+    
+    功能说明:
+    创建模型、优化器，并初始化参数。支持从预训练权重加载或从 checkpoint 恢复。
+    
+    参数:
+        config: 训练配置。
+        init_rng: 初始化用的随机密钥。
+        mesh: JAX 设备网格，用于分布式训练。
+        resume: 是否从 checkpoint 恢复。
+        
+    返回:
+        train_state: 包含模型参数、优化器状态等的对象。
+        state_sharding: 参数的分片策略 (Sharding)。
+        
+    实现细节:
+    1. 创建优化器 (tx)。
+    2. 定义 `init` 函数：
+       - 创建模型实例。
+       - 如果有预训练权重 (partial_params)，合并到模型中。
+       - 将冻结的参数转换为 bfloat16 以节省显存。
+       - 创建 TrainState 对象，包含参数、优化器状态和 EMA 参数。
+    3. 计算 TrainState 的形状 (eval_shape) 和分片策略 (FSDP)。
+    4. 如果是 resume 模式，直接返回形状和分片，后续由 checkpoint 恢复数据。
+    5. 如果是新训练，加载预训练权重，并使用 JIT 编译的 `init` 函数初始化真正的 TrainState。
+    """
     tx = _optimizer.create_optimizer(config.optimizer, config.lr_schedule, weight_decay_mask=None)
 
     def init(rng: at.KeyArrayLike, partial_params: at.Params | None = None) -> training_utils.TrainState:
@@ -140,6 +192,30 @@ def train_step(
     state: training_utils.TrainState,
     batch: tuple[_model.Observation, _model.Actions],
 ) -> tuple[training_utils.TrainState, dict[str, at.Array]]:
+    """执行单步训练更新。
+    
+    功能说明:
+    计算损失、梯度，更新模型参数和优化器状态，并更新 EMA (指数移动平均) 参数。
+    
+    参数:
+        config: 训练配置。
+        rng: 随机密钥。
+        state: 当前训练状态。
+        batch: 输入数据批次 (观测, 动作)。
+        
+    返回:
+        new_state: 更新后的训练状态。
+        info: 包含 loss、梯度范数等信息的字典。
+        
+    实现细节:
+    1. 重建模型 (nnx.merge)。
+    2. 定义损失函数 `loss_fn`，调用 `model.compute_loss`。
+    3. 使用 `nnx.value_and_grad` 计算损失和梯度，仅针对可训练参数 (trainable_filter)。
+    4. 使用 optax 应用梯度更新，得到新参数。
+    5. 更新模型状态。
+    6. 如果启用了 EMA，更新 EMA 参数。
+    7. 计算并返回监控指标 (loss, grad_norm, param_norm)。
+    """
     model = nnx.merge(state.model_def, state.params)
     model.train()
 
@@ -192,6 +268,23 @@ def train_step(
 
 
 def main(config: _config.TrainConfig):
+    """主训练循环。
+    
+    功能说明:
+    协调整个训练过程：初始化环境、加载数据、初始化模型、执行训练循环、记录日志和保存检查点。
+    
+    实现细节:
+    1. 初始化日志和 JAX 配置。
+    2. 设置随机数种子和设备网格 (Mesh)。
+    3. 初始化 Checkpoint 管理器和 WandB。
+    4. 创建数据加载器 (DataLoader)，并进行一次预取以验证数据。
+    5. 初始化训练状态 (init_train_state)，如果需要则从 checkpoint 恢复。
+    6. JIT 编译训练步函数 (train_step)，指定分片策略。
+    7. 进入训练循环 (tqdm):
+       - 执行 train_step。
+       - 定期记录日志到 WandB 和控制台。
+       - 定期保存 Checkpoint。
+    """
     init_logging()
     logging.info(f"Running on: {platform.node()}")
 
